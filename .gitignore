@@ -1,0 +1,47 @@
+# Salidas de compilación
+/target/
+**/*.rs.bk
+
+# Variables de entorno
+.env
+.env.*
+
+# Archivos temporales y del sistema
+*.tmp
+*.temp
+*.bak
+*.swp
+*~
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Logs locales
+*.log
+logs/
+
+# Archivos multimedia pesados de prueba (mantener assets/ del repositorio)
+*.mp4
+*.mkv
+*.webm
+*.avi
+*.mov
+*.flv
+*.wmv
+*.m4v
+*.mp3
+*.wav
+*.flac
+*.m4a
+*.raw
+*.psd
+*.tiff
+*.tif
+*.bmp
+*.gif
+*.png
+*.jpg
+*.jpeg
+*.webp
+!assets/
+!assets/**
