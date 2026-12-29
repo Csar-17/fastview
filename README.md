@@ -4,6 +4,8 @@ Visor de imágenes instantáneo y ligero para Windows escrito en Rust (`v0.3.0`)
 
 ## Uso en Windows
 
+> **Nota sobre Windows SmartScreen:** los ejecutables de *Releases* no incluyen firma digital comercial, por lo que Windows puede mostrar una advertencia al abrirlos por primera vez (*Más información → Ejecutar de todas formas*). El código fuente completo está disponible en este repositorio si prefieres compilarlo tú mismo.
+
 FastView abre PNG, JPEG, GIF, WebP y BMP. Arrastra una imagen a la ventana, pulsa **Abrir** o pasa la ruta como primer argumento.
 
 ```powershell
@@ -89,3 +91,10 @@ cargo build --release
 ## Assets pendientes
 
 La carpeta `assets/` contiene por ahora `icon.ico` y un marcador `.gitkeep`. Los recursos gráficos adicionales (`demo.gif`, capturas) se añadirán en iteraciones posteriores.
+
+## Otras herramientas de la suite
+
+- [`fastshot`](https://github.com/Csar-17/fastshot) — capturas nativas Win32 con *Pin to screen*.
+- [`cleanboot`](https://github.com/Csar-17/cleanboot) — gestor reversible de inicio, tareas y servicios.
+- [`linkpull`](https://github.com/Csar-17/linkpull) — descargador de vídeo/audio sobre `yt-dlp` y `ffmpeg`.
+- [`logpeek`](https://github.com/Csar-17/logpeek) — visor de logs pesados *(en pausa en `v0.1.0`)*.
