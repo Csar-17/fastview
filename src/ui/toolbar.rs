@@ -43,6 +43,12 @@ pub enum UnsavedChoice {
     KeepEditing,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrashChoice {
+    Confirm,
+    Cancel,
+}
+
 pub struct EditorBarState {
     pub tool: EditTool,
     pub aspect: AspectRatio,
@@ -158,6 +164,13 @@ const TOOL_ITEMS: &[ButtonSpec] = &[
         shortcut: "",
         tooltip: "Mostrar en carpeta",
     },
+    ButtonSpec {
+        action: DeleteToTrash,
+        icon: Icon::Trash,
+        label: "Mover a la Papelera",
+        shortcut: "Supr",
+        tooltip: "Mover a la Papelera (Supr)",
+    },
 ];
 
 const OPEN_SPEC: ButtonSpec = ButtonSpec {
@@ -262,7 +275,7 @@ pub fn show(ui: &mut Ui, state: &ToolbarState) -> Option<Action> {
                 if show_tools {
                     capsule(ui, |ui| {
                         for (idx, spec) in TOOL_ITEMS.iter().enumerate() {
-                            if idx == 1 {
+                            if idx == 1 || idx == 3 {
                                 thin_divider(ui);
                             }
                             if tool_icon_button(ui, spec, state) {
@@ -695,6 +708,7 @@ pub fn context_menu(ui: &mut Ui, state: &ToolbarState, toolbar_visible: bool) ->
         None,
         Some((Open, Icon::OpenFolder, "Abrir archivo", "Ctrl+O")),
         Some((ShowInFolder, Icon::RevealFolder, "Mostrar en carpeta", "")),
+        Some((DeleteToTrash, Icon::Trash, "Mover a la Papelera", "Supr")),
     ];
     let mut clicked = None;
     for entry in entries {
@@ -988,6 +1002,90 @@ pub fn unsaved_modal(ctx: &egui::Context, file_name: &str) -> Option<UnsavedChoi
 
     if choice.is_none() && modal.should_close() {
         return Some(UnsavedChoice::KeepEditing);
+    }
+    choice
+}
+
+pub fn trash_modal(
+    ctx: &egui::Context,
+    file_name: &str,
+    has_unsaved_edits: bool,
+) -> Option<TrashChoice> {
+    let mut choice = None;
+    let warn_accent = Color32::from_rgb(235, 134, 108);
+    let modal = egui::Modal::new(egui::Id::unique("move_to_trash_modal"))
+        .backdrop_color(Color32::from_black_alpha(170))
+        .frame(modal_frame())
+        .show(ctx, |ui| {
+            ui.set_width(395.0);
+            ui.spacing_mut().item_spacing.y = 10.0;
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (icon_rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                icons::paint(Icon::Trash, ui.painter(), icon_rect, warn_accent);
+                ui.label(
+                    RichText::new("Mover a la Papelera")
+                        .size(15.5)
+                        .strong()
+                        .color(Color32::from_rgb(238, 242, 248)),
+                );
+            });
+
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "¿Mover \"{file_name}\" a la Papelera de reciclaje de Windows? Podrás recuperarlo desde la Papelera."
+                    ))
+                    .size(13.0)
+                    .color(Color32::from_rgb(198, 206, 218)),
+                )
+                .wrap(),
+            );
+
+            if has_unsaved_edits {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(48, 38, 20))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(166, 124, 46)))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Tienes cambios sin guardar en el modo edición; al enviarlo a la Papelera se descartarán.",
+                                )
+                                .size(12.0)
+                                .color(Color32::from_rgb(245, 206, 120)),
+                            )
+                            .wrap(),
+                        );
+                    });
+            }
+
+            ui.add_space(2.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if dialog_button_styled(ui, "Mover a la Papelera", DialogButtonStyle::Warning) {
+                    choice = Some(TrashChoice::Confirm);
+                }
+                if dialog_button(ui, "Cancelar", false) {
+                    choice = Some(TrashChoice::Cancel);
+                }
+            });
+        });
+
+    if choice.is_none() {
+        if modal.should_close() {
+            return Some(TrashChoice::Cancel);
+        }
+        if modal.is_top_modal
+            && !modal.any_popup_open
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+        {
+            return Some(TrashChoice::Confirm);
+        }
     }
     choice
 }
@@ -1532,7 +1630,23 @@ fn color_swatch(ui: &mut Ui, rgba: [u8; 4], selected: bool, name: &str) -> bool 
     clicked
 }
 
+#[derive(Clone, Copy)]
+enum DialogButtonStyle {
+    Primary,
+    Secondary,
+    Warning,
+}
+
 fn dialog_button(ui: &mut Ui, label: &str, primary: bool) -> bool {
+    let style = if primary {
+        DialogButtonStyle::Primary
+    } else {
+        DialogButtonStyle::Secondary
+    };
+    dialog_button_styled(ui, label, style)
+}
+
+fn dialog_button_styled(ui: &mut Ui, label: &str, style: DialogButtonStyle) -> bool {
     let font = FontId::proportional(13.0);
     let galley = ui
         .painter()
@@ -1541,28 +1655,41 @@ fn dialog_button(ui: &mut Ui, label: &str, primary: bool) -> bool {
     let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
     let hovered = response.hovered();
     let down = response.is_pointer_button_down_on();
-    let (fill, stroke, fg) = if primary {
-        let bg = if down {
-            Color32::from_rgb(90, 198, 186)
-        } else if hovered {
-            Color32::from_rgb(132, 232, 220)
-        } else {
-            super::ACCENT
-        };
-        (bg, Stroke::NONE, Color32::from_rgb(9, 28, 31))
-    } else {
-        let bg = if down {
-            Color32::from_rgb(56, 63, 75)
-        } else if hovered {
-            Color32::from_rgb(47, 53, 63)
-        } else {
-            Color32::from_rgb(37, 41, 48)
-        };
-        (
-            bg,
-            Stroke::new(1.0, Color32::from_rgb(64, 71, 84)),
-            Color32::from_rgb(220, 226, 234),
-        )
+    let (fill, stroke, fg) = match style {
+        DialogButtonStyle::Primary => {
+            let bg = if down {
+                Color32::from_rgb(90, 198, 186)
+            } else if hovered {
+                Color32::from_rgb(132, 232, 220)
+            } else {
+                super::ACCENT
+            };
+            (bg, Stroke::NONE, Color32::from_rgb(9, 28, 31))
+        }
+        DialogButtonStyle::Warning => {
+            let bg = if down {
+                Color32::from_rgb(198, 96, 78)
+            } else if hovered {
+                Color32::from_rgb(240, 138, 116)
+            } else {
+                Color32::from_rgb(220, 114, 94)
+            };
+            (bg, Stroke::NONE, Color32::from_rgb(24, 11, 10))
+        }
+        DialogButtonStyle::Secondary => {
+            let bg = if down {
+                Color32::from_rgb(56, 63, 75)
+            } else if hovered {
+                Color32::from_rgb(47, 53, 63)
+            } else {
+                Color32::from_rgb(37, 41, 48)
+            };
+            (
+                bg,
+                Stroke::new(1.0, Color32::from_rgb(64, 71, 84)),
+                Color32::from_rgb(220, 226, 234),
+            )
+        }
     };
     ui.painter()
         .rect(rect, 7, fill, stroke, egui::StrokeKind::Inside);

@@ -38,6 +38,7 @@ pub enum Icon {
     Save,
     SaveAs,
     Check,
+    Trash,
 }
 
 pub fn paint(icon: Icon, painter: &Painter, rect: Rect, color: Color32) {
@@ -345,6 +346,19 @@ pub fn paint(icon: Icon, painter: &Painter, rect: Rect, color: Color32) {
         Icon::Check => {
             painter.line(vec![p(0.20, 0.54), p(0.42, 0.76), p(0.82, 0.26)], stroke);
         }
+        Icon::Trash => {
+            painter.line_segment([p(0.20, 0.29), p(0.80, 0.29)], stroke);
+            painter.line(
+                vec![p(0.38, 0.29), p(0.38, 0.17), p(0.62, 0.17), p(0.62, 0.29)],
+                stroke,
+            );
+            painter.line(
+                vec![p(0.27, 0.29), p(0.31, 0.84), p(0.69, 0.84), p(0.73, 0.29)],
+                stroke,
+            );
+            painter.line_segment([p(0.43, 0.43), p(0.44, 0.71)], stroke);
+            painter.line_segment([p(0.57, 0.43), p(0.56, 0.71)], stroke);
+        }
     }
 }
 
@@ -435,6 +449,7 @@ mod tests {
             Icon::Save,
             Icon::SaveAs,
             Icon::Check,
+            Icon::Trash,
         ] {
             paint(icon, &painter, rect, Color32::WHITE);
         }

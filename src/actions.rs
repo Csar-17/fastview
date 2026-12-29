@@ -26,6 +26,7 @@ pub enum Action {
     CopyImage,
     CopyPath,
     ShowInFolder,
+    DeleteToTrash,
     Edit,
     Undo,
     Redo,
@@ -93,6 +94,7 @@ impl Action {
             Key::R if modifiers.shift => Self::RotateLeft,
             Key::R => Self::RotateRight,
             Key::E => Self::Edit,
+            Key::Delete if !modifiers.shift && !modifiers.alt => Self::DeleteToTrash,
             Key::F11 => Self::Fullscreen,
             Key::T => Self::Toolbar,
             Key::G => Self::Grid,
@@ -160,6 +162,16 @@ pub fn show_in_folder(_: &Path) -> io::Result<()> {
     Err(io::Error::other(
         "El Explorador solo está disponible en Windows",
     ))
+}
+
+#[cfg(windows)]
+pub fn move_to_trash(path: &Path) -> Result<(), String> {
+    crate::trash::move_to_trash(path)
+}
+
+#[cfg(not(windows))]
+pub fn move_to_trash(_: &Path) -> Result<(), String> {
+    Err("La Papelera de reciclaje solo está disponible en Windows".to_owned())
 }
 
 #[cfg(test)]
@@ -235,6 +247,20 @@ mod tests {
         assert_eq!(
             Action::shortcut(&key(Key::S, ctrl_shift)),
             Some(Action::SaveAs)
+        );
+        assert_eq!(
+            Action::shortcut(&key(Key::Delete, Modifiers::NONE)),
+            Some(Action::DeleteToTrash)
+        );
+        assert_eq!(
+            Action::shortcut(&key(
+                Key::Delete,
+                Modifiers {
+                    shift: true,
+                    ..Default::default()
+                }
+            )),
+            None
         );
     }
 }

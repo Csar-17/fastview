@@ -15,7 +15,7 @@ use crate::{
         self, EditOp, EditTool, EditorSession, QUICK_COLORS, SaveFormat, apply_ops, image_to_rgba,
         rgba_has_alpha, save_image_atomic,
     },
-    image_loader::{Decoded, ImageLoader, Metadata, Selection},
+    image_loader::{Decoded, ImageLoader, Metadata, PageContent, Selection},
     ui::{
         ACCENT,
         crop_overlay::{AnnotationOverlayState, AnnotationStyle, CanvasGeometry, CropOverlayState},
@@ -23,7 +23,7 @@ use crate::{
         status_bar::{self, Notice},
         toolbar::{
             self, AssocDialogChoice, EDITOR_HEIGHT, EditorBarState, EditorCommand, OverwriteChoice,
-            ToolbarState, UnsavedChoice,
+            ToolbarState, TrashChoice, UnsavedChoice,
         },
     },
     viewport::Viewport,
@@ -63,6 +63,11 @@ enum ModalDialog {
         file_name: String,
         pending: PendingLeave,
     },
+    MoveToTrash {
+        path: PathBuf,
+        file_name: String,
+        has_unsaved_edits: bool,
+    },
 }
 
 pub struct FastView {
@@ -80,6 +85,7 @@ pub struct FastView {
     windows_registered: bool,
     modal: Option<ModalDialog>,
     allow_close_once: bool,
+    icons_verified: bool,
 }
 
 impl FastView {
@@ -106,6 +112,9 @@ impl FastView {
         #[cfg(not(windows))]
         let windows_registered = false;
 
+        #[cfg(windows)]
+        crate::windows_assoc::ensure_window_icons(include_bytes!("../assets/icon.ico"));
+
         Ok(Self {
             config: Config::default(),
             initial_path,
@@ -121,6 +130,7 @@ impl FastView {
             windows_registered,
             modal: None,
             allow_close_once: false,
+            icons_verified: false,
         })
     }
 
@@ -148,11 +158,13 @@ impl FastView {
         self.loading = false;
         self.position = page.position;
         self.count = page.count;
-        match page.image {
-            Ok((image, preview)) => {
-                if page.is_reload
-                    && let Some(display) = &mut self.displayed
-                {
+        match page.content {
+            PageContent::Image {
+                decoded: image,
+                preview,
+                is_reload,
+            } => {
+                if is_reload && let Some(display) = &mut self.displayed {
                     let same_dims = display.image.pixels.width() == image.pixels.width()
                         && display.image.pixels.height() == image.pixels.height();
                     display.image = image;
@@ -217,12 +229,14 @@ impl FastView {
                     view,
                 });
             }
-            Err(error) => {
+            PageContent::Empty => {
+                self.edit = None;
+                self.displayed = None;
+            }
+            PageContent::Error(error) => {
                 self.notice = Some(Notice::new(Err(error)));
-                if !page.is_reload {
-                    self.edit = None;
-                    self.displayed = None;
-                }
+                self.edit = None;
+                self.displayed = None;
             }
         }
     }
@@ -628,6 +642,7 @@ impl FastView {
                 };
             }
             Action::Grid => self.config.alpha_grid = !self.config.alpha_grid,
+            Action::DeleteToTrash => self.prompt_move_to_trash(),
             Action::Edit => {
                 if self.edit.is_some() {
                     self.request_leave(PendingLeave::ExitEdit, ctx);
@@ -700,6 +715,30 @@ impl FastView {
                 if let Some(result) = result {
                     self.notice = Some(Notice::new(result));
                 }
+            }
+        }
+    }
+
+    fn prompt_move_to_trash(&mut self) {
+        let Some(display) = &self.displayed else {
+            return;
+        };
+        self.modal = Some(ModalDialog::MoveToTrash {
+            path: display.image.meta.path.clone(),
+            file_name: display.image.meta.name.clone(),
+            has_unsaved_edits: self.has_unsaved_edits(),
+        });
+    }
+
+    fn confirm_move_to_trash(&mut self, path: PathBuf, file_name: &str, ctx: &Context) {
+        match actions::move_to_trash(&path) {
+            Ok(()) => {
+                self.edit = None;
+                self.load(ctx, Selection::RemoveDeleted(path));
+                self.notice = Some(Notice::info(format!("Movida a la Papelera: {file_name}")));
+            }
+            Err(error) => {
+                self.notice = Some(Notice::new(Err(error)));
             }
         }
     }
@@ -996,6 +1035,17 @@ impl FastView {
 impl eframe::App for FastView {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        #[cfg(windows)]
+        if !self.icons_verified
+            && crate::windows_assoc::ensure_window_icons(include_bytes!("../assets/icon.ico"))
+            && ctx.input(|i| i.viewport().focused == Some(true))
+        {
+            self.icons_verified = true;
+        }
+        #[cfg(not(windows))]
+        {
+            self.icons_verified = true;
+        }
         self.receive(&ctx);
 
         if ctx.input(|i| i.viewport().close_requested()) {
@@ -1034,10 +1084,13 @@ impl eframe::App for FastView {
 
         let modal_open = self.modal.is_some();
         if !modal_open {
+            let wants_kb = ctx.egui_wants_keyboard_input();
+            let editing = self.edit.is_some();
             let shortcuts = ctx.input(|i| {
                 i.events
                     .iter()
                     .filter_map(Action::shortcut)
+                    .filter(|action| *action != Action::DeleteToTrash || (!wants_kb && !editing))
                     .collect::<Vec<_>>()
             });
             for action in shortcuts {
@@ -1151,6 +1204,22 @@ impl eframe::App for FastView {
                         self.execute_pending_leave(pending, &ctx);
                     }
                     Some(UnsavedChoice::KeepEditing) => self.modal = None,
+                    None => {}
+                }
+            }
+            Some(ModalDialog::MoveToTrash {
+                path,
+                file_name,
+                has_unsaved_edits,
+            }) => {
+                let path = path.clone();
+                let file_name = file_name.clone();
+                match toolbar::trash_modal(&ctx, &file_name, *has_unsaved_edits) {
+                    Some(TrashChoice::Confirm) => {
+                        self.modal = None;
+                        self.confirm_move_to_trash(path, &file_name, &ctx);
+                    }
+                    Some(TrashChoice::Cancel) => self.modal = None,
                     None => {}
                 }
             }

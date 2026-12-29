@@ -210,6 +210,9 @@ impl Folder {
     }
 
     fn prefetch(&mut self, index: usize) {
+        if index >= self.paths.len() {
+            return;
+        }
         let used: u64 = self
             .cache
             .iter()
@@ -224,12 +227,54 @@ impl Folder {
             self.cache.insert(index, Arc::new(image));
         }
     }
+
+    fn remove(&mut self, deleted_path: &Path) -> bool {
+        let Some(removed) = self.paths.iter().position(|item| {
+            item == deleted_path
+                || item
+                    .as_os_str()
+                    .eq_ignore_ascii_case(deleted_path.as_os_str())
+        }) else {
+            return false;
+        };
+        let old_len = self.paths.len();
+        self.paths.remove(removed);
+        let old_cache = std::mem::take(&mut self.cache);
+        for (key, value) in old_cache {
+            if key < removed {
+                self.cache.insert(key, value);
+            } else if key > removed {
+                self.cache.insert(key - 1, value);
+            }
+        }
+        self.index = next_index_after_removal(old_len, self.index, removed).unwrap_or(0);
+        true
+    }
+}
+
+pub fn next_index_after_removal(len: usize, current: usize, removed: usize) -> Option<usize> {
+    if len <= 1 || removed >= len {
+        return None;
+    }
+    let next = if current == removed {
+        if removed + 1 < len {
+            removed
+        } else {
+            removed - 1
+        }
+    } else if current > removed {
+        current - 1
+    } else {
+        current
+    };
+    Some(next)
 }
 
 #[derive(Clone)]
 pub enum Selection {
     Open(PathBuf),
     RefreshSaved(PathBuf),
+    RemoveDeleted(PathBuf),
     Step(isize),
 }
 
@@ -239,11 +284,20 @@ struct Request {
     max_side: u32,
 }
 
+pub enum PageContent {
+    Image {
+        decoded: Arc<Decoded>,
+        preview: ColorImage,
+        is_reload: bool,
+    },
+    Empty,
+    Error(String),
+}
+
 pub struct Page {
     pub position: usize,
     pub count: usize,
-    pub is_reload: bool,
-    pub image: Result<(Arc<Decoded>, ColorImage), String>,
+    pub content: PageContent,
 }
 
 pub struct ImageLoader {
@@ -279,6 +333,9 @@ impl ImageLoader {
                     return Err("Elige una imagen PNG, JPEG, GIF, WebP o BMP".into());
                 }
                 Selection::RefreshSaved(std::path::absolute(path).map_err(|e| e.to_string())?)
+            }
+            Selection::RemoveDeleted(path) => {
+                Selection::RemoveDeleted(std::path::absolute(path).map_err(|e| e.to_string())?)
             }
             step => step,
         };
@@ -318,15 +375,22 @@ fn worker(ctx: Context, jobs: mpsc::Receiver<Request>, pages: mpsc::Sender<(u64,
         };
         // Acumula pulsaciones rápidas y da prioridad a la selección sobre las precargas.
         let mut is_reload = false;
+        let mut saw_remove = false;
         loop {
             match job.selection {
                 Selection::Open(path) => {
                     is_reload = false;
+                    saw_remove = false;
                     folder = Folder::open(path);
                 }
                 Selection::RefreshSaved(path) => {
                     is_reload = true;
+                    saw_remove = false;
                     folder = Folder::open(path);
+                }
+                Selection::RemoveDeleted(path) => {
+                    is_reload = false;
+                    saw_remove = folder.remove(&path) || saw_remove;
                 }
                 Selection::Step(delta) if !folder.paths.is_empty() => {
                     is_reload = false;
@@ -338,18 +402,36 @@ fn worker(ctx: Context, jobs: mpsc::Receiver<Request>, pages: mpsc::Sender<(u64,
             job = next;
         }
         if folder.paths.is_empty() {
+            pending.clear();
+            if saw_remove {
+                let page = Page {
+                    position: 0,
+                    count: 0,
+                    content: PageContent::Empty,
+                };
+                if pages.send((job.id, page)).is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+            }
             continue;
         }
         pending = folder.neighbors();
-        let image = folder.current().map(|decoded| {
-            let preview = decoded.preview(job.max_side);
-            (decoded, preview)
-        });
+        let content = match folder.current() {
+            Ok(decoded) => {
+                let preview = decoded.preview(job.max_side);
+                PageContent::Image {
+                    decoded,
+                    preview,
+                    is_reload,
+                }
+            }
+            Err(err) => PageContent::Error(err),
+        };
         let page = Page {
             position: folder.index + 1,
             count: folder.paths.len(),
-            is_reload,
-            image,
+            content,
         };
         if pages.send((job.id, page)).is_err() {
             break;
@@ -499,10 +581,55 @@ mod tests {
         let timeout = Duration::from_secs(5);
         loader.request(Selection::Open(broken), 8).unwrap();
         let (_, first) = loader.results.recv_timeout(timeout).unwrap();
-        assert!(first.image.is_err());
+        assert!(matches!(first.content, PageContent::Error(_)));
         loader.request(Selection::Step(1), 8).unwrap();
         let (_, second) = loader.results.recv_timeout(timeout).unwrap();
         assert_eq!((second.position, second.count), (2, 2));
-        assert_eq!(second.image.unwrap().1.resolution(), [8, 4]);
+        match second.content {
+            PageContent::Image { preview, .. } => assert_eq!(preview.resolution(), [8, 4]),
+            _ => panic!("Se esperaba imagen válida tras avanzar"),
+        }
+    }
+
+    #[test]
+    fn computes_next_index_after_removing_first_middle_last_and_only_image() {
+        assert_eq!(next_index_after_removal(4, 0, 0), Some(0));
+        assert_eq!(next_index_after_removal(4, 1, 1), Some(1));
+        assert_eq!(next_index_after_removal(4, 3, 3), Some(2));
+        assert_eq!(next_index_after_removal(1, 0, 0), None);
+        assert_eq!(next_index_after_removal(0, 0, 0), None);
+        assert_eq!(next_index_after_removal(3, 2, 0), Some(1));
+    }
+
+    #[test]
+    fn folder_remove_purges_deleted_entry_and_reindexes_cache() {
+        let dir = Fixture::new("remove");
+        for name in ["1.png", "2.png", "3.png"] {
+            DynamicImage::new_rgb8(8, 8).save(dir.0.join(name)).unwrap();
+        }
+        let mut folder = Folder::open(dir.0.join("2.png"));
+        folder.current().unwrap();
+        for idx in folder.neighbors() {
+            folder.prefetch(idx);
+        }
+        assert_eq!(folder.cache.len(), 3);
+
+        // Borrar intermedia ("2.png", índice 1): debe avanzar a "3.png" (nuevo índice 1).
+        assert!(folder.remove(&dir.0.join("2.png")));
+        assert_eq!(folder.paths.len(), 2);
+        assert_eq!(folder.index, 1);
+        assert_eq!(folder.cache.len(), 2);
+        assert_eq!(folder.current().unwrap().meta.name, "3.png");
+
+        // Borrar última ("3.png", índice 1): debe retroceder a "1.png" (índice 0).
+        assert!(folder.remove(&dir.0.join("3.png")));
+        assert_eq!(folder.paths.len(), 1);
+        assert_eq!(folder.index, 0);
+        assert_eq!(folder.current().unwrap().meta.name, "1.png");
+
+        // Borrar única ("1.png"): deja la carpeta vacía y limpia la caché.
+        assert!(folder.remove(&dir.0.join("1.png")));
+        assert!(folder.paths.is_empty());
+        assert!(folder.cache.is_empty());
     }
 }

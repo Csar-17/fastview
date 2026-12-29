@@ -51,6 +51,7 @@ Pulsa **Editar** o `E` para abrir el panel inferior de edición sin salir del vi
 | Deshacer o rehacer (edición) | `Ctrl+Z` / `Ctrl+Y` o `Ctrl+Shift+Z` |
 | Guardar o Guardar como (edición) | `Ctrl+S` / `Ctrl+Shift+S` |
 | Copiar imagen o ruta | `Ctrl+C` o `Ctrl+Shift+C` |
+| Mover imagen a la Papelera | `Supr` |
 | Mostrar u ocultar la barra superior | `T` |
 | Alternar cuadrícula de transparencia | `G` |
 | Alternar pantalla completa | `F11` |

@@ -5,27 +5,35 @@ use std::{
     mem::size_of,
     path::{Component, Path, PathBuf},
     ptr,
+    sync::OnceLock,
 };
 
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, INVALID_HANDLE_VALUE, S_FALSE,
-        S_OK,
+        ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HWND, INVALID_HANDLE_VALUE,
+        LPARAM, S_FALSE, S_OK,
     },
     System::{
         Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize},
         Console::{
             ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
         },
+        LibraryLoader::GetModuleHandleW,
         Registry::{
             HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
             RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW,
             RegGetValueW, RegOpenKeyExW, RegSetValueExW,
         },
+        Threading::GetCurrentThreadId,
     },
     UI::{
         Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, ShellExecuteW},
-        WindowsAndMessaging::SW_SHOWNORMAL,
+        WindowsAndMessaging::{
+            CreateIconFromResourceEx, EnumThreadWindows, GCLP_HICON, GCLP_HICONSM, GW_OWNER,
+            GetSystemMetrics, GetWindow, GetWindowTextW, ICON_BIG, ICON_SMALL, IMAGE_ICON,
+            LR_DEFAULTCOLOR, LR_SHARED, LoadImageW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+            SW_SHOWNORMAL, SendMessageW, SetClassLongPtrW, WM_GETICON, WM_SETICON,
+        },
     },
 };
 
@@ -269,6 +277,117 @@ pub fn attach_parent_console() {
             AttachConsole(ATTACH_PARENT_PROCESS);
         }
     }
+}
+
+pub fn ensure_window_icons(ico_bytes: &[u8]) -> bool {
+    let hwnd = find_main_window_on_thread();
+    if hwnd.is_null() {
+        return false;
+    }
+
+    static CACHED_ICONS: OnceLock<(isize, isize)> = OnceLock::new();
+    let &(h_big, h_small) = CACHED_ICONS.get_or_init(|| {
+        let (cx_big, cy_big, cx_sm, cy_sm) = unsafe {
+            (
+                GetSystemMetrics(SM_CXICON).max(32),
+                GetSystemMetrics(SM_CYICON).max(32),
+                GetSystemMetrics(SM_CXSMICON).max(16),
+                GetSystemMetrics(SM_CYSMICON).max(16),
+            )
+        };
+        let big = load_exe_icon(cx_big, cy_big)
+            .or_else(|| create_icon_from_ico(ico_bytes, cx_big))
+            .unwrap_or(0);
+        let small = load_exe_icon(cx_sm, cy_sm)
+            .or_else(|| create_icon_from_ico(ico_bytes, cx_sm))
+            .unwrap_or(0);
+        (big, small)
+    });
+
+    unsafe {
+        if h_big != 0 && SendMessageW(hwnd, WM_GETICON, ICON_BIG as usize, 0) != h_big {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, h_big);
+            SetClassLongPtrW(hwnd, GCLP_HICON, h_big);
+        }
+        if h_small != 0 && SendMessageW(hwnd, WM_GETICON, ICON_SMALL as usize, 0) != h_small {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, h_small);
+            SetClassLongPtrW(hwnd, GCLP_HICONSM, h_small);
+        }
+    }
+    true
+}
+
+fn find_main_window_on_thread() -> HWND {
+    let mut found: HWND = ptr::null_mut();
+    let tid = unsafe { GetCurrentThreadId() };
+    unsafe {
+        EnumThreadWindows(tid, Some(enum_fastview_hwnd), (&raw mut found) as LPARAM);
+    }
+    found
+}
+
+unsafe extern "system" fn enum_fastview_hwnd(hwnd: HWND, lparam: LPARAM) -> i32 {
+    let owner = unsafe { GetWindow(hwnd, GW_OWNER) };
+    if !owner.is_null() {
+        return 1;
+    }
+    let mut buf = [0u16; 32];
+    let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if len > 0 && String::from_utf16_lossy(&buf[..len as usize]) == "fastview" {
+        let out = unsafe { &mut *(lparam as *mut HWND) };
+        *out = hwnd;
+        return 0;
+    }
+    1
+}
+
+fn load_exe_icon(cx: i32, cy: i32) -> Option<isize> {
+    const IDI_MAIN: *const u16 = ptr::without_provenance(1);
+    let hinst = unsafe { GetModuleHandleW(ptr::null()) };
+    if hinst.is_null() {
+        return None;
+    }
+    let handle = unsafe { LoadImageW(hinst, IDI_MAIN, IMAGE_ICON, cx, cy, LR_SHARED) };
+    (!handle.is_null()).then_some(handle as isize)
+}
+
+fn create_icon_from_ico(ico_bytes: &[u8], target_size: i32) -> Option<isize> {
+    if ico_bytes.len() < 6 {
+        return None;
+    }
+    let count = u16::from_le_bytes([ico_bytes[4], ico_bytes[5]]) as usize;
+    if ico_bytes.len() < 6 + count * 16 || count == 0 {
+        return None;
+    }
+    let target = target_size.max(16) as u32;
+    let best = (0..count)
+        .filter_map(|i| {
+            let entry = &ico_bytes[6 + i * 16..6 + (i + 1) * 16];
+            let w = if entry[0] == 0 {
+                256
+            } else {
+                u32::from(entry[0])
+            };
+            let len = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
+            let off = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
+            ico_bytes
+                .get(off..off.saturating_add(len))
+                .map(|slice| (w, slice))
+        })
+        .min_by_key(|(w, _)| (*w < target, w.abs_diff(target)));
+    let (_, payload) = best?;
+    let handle = unsafe {
+        CreateIconFromResourceEx(
+            payload.as_ptr(),
+            payload.len() as u32,
+            1,
+            0x0003_0000,
+            target as i32,
+            target as i32,
+            LR_DEFAULTCOLOR,
+        )
+    };
+    (!handle.is_null()).then_some(handle as isize)
 }
 
 fn notify_associations_changed() {
