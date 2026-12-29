@@ -20,20 +20,34 @@ const EMBEDDED_ICO: &[u8] = include_bytes!("../assets/icon.ico");
 
 #[derive(Debug, PartialEq, Eq)]
 enum LaunchMode {
-    Viewer(Option<PathBuf>),
+    Viewer {
+        path: Option<PathBuf>,
+        open_in_edit: bool,
+    },
     Register,
     Unregister,
 }
 
-fn parse_launch_mode<I>(mut args: I) -> LaunchMode
+fn parse_launch_mode<I>(args: I) -> LaunchMode
 where
     I: Iterator<Item = OsString>,
 {
-    match args.nth(1) {
-        Some(arg) if arg == "--register" => LaunchMode::Register,
-        Some(arg) if arg == "--unregister" => LaunchMode::Unregister,
-        other => LaunchMode::Viewer(other.map(PathBuf::from)),
+    let mut path = None;
+    let mut open_in_edit = false;
+    for arg in args.skip(1) {
+        if arg == "--register" {
+            return LaunchMode::Register;
+        }
+        if arg == "--unregister" {
+            return LaunchMode::Unregister;
+        }
+        if arg == "--edit" {
+            open_in_edit = true;
+        } else if path.is_none() {
+            path = Some(PathBuf::from(arg));
+        }
     }
+    LaunchMode::Viewer { path, open_in_edit }
 }
 
 fn parse_ico_entries(ico_bytes: &[u8]) -> Vec<(u32, u32, u16, &[u8])> {
@@ -136,7 +150,7 @@ fn window_icon() -> Option<egui::IconData> {
     })
 }
 
-fn run_viewer(path: Option<PathBuf>) -> eframe::Result {
+fn run_viewer(path: Option<PathBuf>, open_in_edit: bool) -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("fastview")
         .with_inner_size([1100.0, 720.0])
@@ -146,35 +160,20 @@ fn run_viewer(path: Option<PathBuf>) -> eframe::Result {
     if let Some(icon) = window_icon() {
         viewport = viewport.with_icon(icon);
     }
-    let mut options = eframe::NativeOptions {
+    let options = eframe::NativeOptions {
         viewport,
         ..Default::default()
     };
-    // Conserva el renderer wgpu. En Windows algunos controladores mantienen un hilo
-    // activo incluso sin repintados con Vulkan y DX12. Respeta la selección explícita.
-    if cfg!(windows)
-        && eframe::wgpu::Backends::from_env().is_none()
-        && let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup
-    {
-        setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters, surface| {
-            adapters
-                .iter()
-                .filter(|adapter| surface.is_none_or(|s| adapter.is_surface_supported(s)))
-                .min_by_key(|adapter| {
-                    let info = adapter.get_info();
-                    (
-                        info.device_type == eframe::wgpu::DeviceType::Cpu,
-                        info.backend != eframe::wgpu::Backend::Gl,
-                    )
-                })
-                .cloned()
-                .ok_or_else(|| "No hay adaptadores gráficos compatibles".to_owned())
-        }));
-    }
     eframe::run_native(
         "fastview",
         options,
-        Box::new(move |cc| Ok(Box::new(app::FastView::new(&cc.egui_ctx, path)?))),
+        Box::new(move |cc| {
+            Ok(Box::new(app::FastView::new(
+                &cc.egui_ctx,
+                path,
+                open_in_edit,
+            )?))
+        }),
     )
 }
 
@@ -227,7 +226,7 @@ fn main() -> ExitCode {
     match parse_launch_mode(std::env::args_os()) {
         LaunchMode::Register => run_assoc_cli(true),
         LaunchMode::Unregister => run_assoc_cli(false),
-        LaunchMode::Viewer(path) => match run_viewer(path) {
+        LaunchMode::Viewer { path, open_in_edit } => match run_viewer(path, open_in_edit) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("{error}");
@@ -279,11 +278,38 @@ mod tests {
 
         assert_eq!(
             parse_launch_mode(args(&["fastview.exe"])),
-            LaunchMode::Viewer(None)
+            LaunchMode::Viewer {
+                path: None,
+                open_in_edit: false,
+            }
         );
         assert_eq!(
             parse_launch_mode(args(&["fastview.exe", r"C:\Fotos\Mi imagen.jpg"])),
-            LaunchMode::Viewer(Some(PathBuf::from(r"C:\Fotos\Mi imagen.jpg")))
+            LaunchMode::Viewer {
+                path: Some(PathBuf::from(r"C:\Fotos\Mi imagen.jpg")),
+                open_in_edit: false,
+            }
+        );
+        assert_eq!(
+            parse_launch_mode(args(&["fastview.exe", "--edit", r"C:\Fotos\Mi imagen.jpg"])),
+            LaunchMode::Viewer {
+                path: Some(PathBuf::from(r"C:\Fotos\Mi imagen.jpg")),
+                open_in_edit: true,
+            }
+        );
+        assert_eq!(
+            parse_launch_mode(args(&["fastview.exe", r"C:\Fotos\Mi imagen.jpg", "--edit"])),
+            LaunchMode::Viewer {
+                path: Some(PathBuf::from(r"C:\Fotos\Mi imagen.jpg")),
+                open_in_edit: true,
+            }
+        );
+        assert_eq!(
+            parse_launch_mode(args(&["fastview.exe", "--edit"])),
+            LaunchMode::Viewer {
+                path: None,
+                open_in_edit: true,
+            }
         );
         assert_eq!(
             parse_launch_mode(args(&["fastview.exe", "--register"])),

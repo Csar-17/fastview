@@ -10,11 +10,16 @@ use arboard::{Clipboard, ImageData};
 use eframe::egui::{Event, Key};
 use image::DynamicImage;
 
+use crate::config::SortMode;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     Open,
     Previous,
     Next,
+    ToggleSortMode,
+    SetSortMode(SortMode),
+    TogglePlayback,
     Fit,
     ActualSize,
     ZoomTo(f32),
@@ -62,6 +67,10 @@ impl Action {
                     key,
                     Key::ArrowLeft
                         | Key::ArrowRight
+                        | Key::PageUp
+                        | Key::PageDown
+                        | Key::Space
+                        | Key::Backspace
                         | Key::Plus
                         | Key::Equals
                         | Key::Minus
@@ -87,6 +96,8 @@ impl Action {
         Some(match key {
             Key::ArrowLeft => Self::Previous,
             Key::ArrowRight => Self::Next,
+            Key::Backspace | Key::PageUp if !modifiers.shift => Self::Previous,
+            Key::Space | Key::PageDown if !modifiers.shift => Self::Next,
             Key::Plus | Key::Equals => Self::ZoomIn,
             Key::Minus => Self::ZoomOut,
             Key::Num0 => Self::Fit,
@@ -94,6 +105,7 @@ impl Action {
             Key::R if modifiers.shift => Self::RotateLeft,
             Key::R => Self::RotateRight,
             Key::E => Self::Edit,
+            Key::P if !modifiers.shift => Self::TogglePlayback,
             Key::Delete if !modifiers.shift && !modifiers.alt => Self::DeleteToTrash,
             Key::F11 => Self::Fullscreen,
             Key::T => Self::Toolbar,
@@ -101,6 +113,22 @@ impl Action {
             Key::Escape => Self::Escape,
             _ => return None,
         })
+    }
+
+    pub fn allowed_for_shortcut(self, wants_text_input: bool, editing: bool) -> bool {
+        if wants_text_input {
+            return matches!(
+                self,
+                Self::Escape | Self::Fullscreen | Self::Open | Self::Save | Self::SaveAs
+            );
+        }
+        if editing {
+            return !matches!(
+                self,
+                Self::DeleteToTrash | Self::Previous | Self::Next | Self::TogglePlayback
+            );
+        }
+        true
     }
 }
 
@@ -177,11 +205,10 @@ pub fn move_to_trash(_: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::egui::Modifiers;
 
     #[test]
     fn distinguishes_copy_image_from_copy_path() {
-        use eframe::egui::Modifiers;
-
         let shortcut = |shift| Event::Key {
             key: Key::C,
             physical_key: None,
@@ -215,8 +242,6 @@ mod tests {
 
     #[test]
     fn recognizes_edit_and_history_shortcuts() {
-        use eframe::egui::Modifiers;
-
         let ctrl = Modifiers {
             ctrl: true,
             command: true,
@@ -262,5 +287,47 @@ mod tests {
             )),
             None
         );
+    }
+
+    #[test]
+    fn supports_space_backspace_page_navigation_and_playback_without_edit_interference() {
+        let key = |key, modifiers| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+
+        assert_eq!(
+            Action::shortcut(&key(Key::Space, Modifiers::NONE)),
+            Some(Action::Next)
+        );
+        assert_eq!(
+            Action::shortcut(&key(Key::PageDown, Modifiers::NONE)),
+            Some(Action::Next)
+        );
+        assert_eq!(
+            Action::shortcut(&key(Key::Backspace, Modifiers::NONE)),
+            Some(Action::Previous)
+        );
+        assert_eq!(
+            Action::shortcut(&key(Key::PageUp, Modifiers::NONE)),
+            Some(Action::Previous)
+        );
+        assert_eq!(
+            Action::shortcut(&key(Key::P, Modifiers::NONE)),
+            Some(Action::TogglePlayback)
+        );
+
+        assert!(Action::Next.allowed_for_shortcut(false, false));
+        assert!(!Action::Next.allowed_for_shortcut(false, true));
+        assert!(!Action::Next.allowed_for_shortcut(true, false));
+        assert!(!Action::Previous.allowed_for_shortcut(false, true));
+        assert!(!Action::Previous.allowed_for_shortcut(true, false));
+        assert!(!Action::TogglePlayback.allowed_for_shortcut(false, true));
+        assert!(!Action::TogglePlayback.allowed_for_shortcut(true, false));
+        assert!(Action::CopyImage.allowed_for_shortcut(false, true));
+        assert!(!Action::CopyImage.allowed_for_shortcut(true, false));
     }
 }

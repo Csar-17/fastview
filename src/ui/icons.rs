@@ -39,6 +39,10 @@ pub enum Icon {
     SaveAs,
     Check,
     Trash,
+    Play,
+    Pause,
+    SortName,
+    SortDate,
 }
 
 pub fn paint(icon: Icon, painter: &Painter, rect: Rect, color: Color32) {
@@ -359,6 +363,29 @@ pub fn paint(icon: Icon, painter: &Painter, rect: Rect, color: Color32) {
             painter.line_segment([p(0.43, 0.43), p(0.44, 0.71)], stroke);
             painter.line_segment([p(0.57, 0.43), p(0.56, 0.71)], stroke);
         }
+        Icon::Play => {
+            painter.add(Shape::convex_polygon(
+                vec![p(0.28, 0.18), p(0.80, 0.50), p(0.28, 0.82)],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        Icon::Pause => {
+            painter.rect_filled(Rect::from_min_max(p(0.24, 0.20), p(0.41, 0.80)), 1.0, color);
+            painter.rect_filled(Rect::from_min_max(p(0.59, 0.20), p(0.76, 0.80)), 1.0, color);
+        }
+        Icon::SortName => {
+            // Flecha descendente a la izquierda + barras de longitud creciente a la derecha.
+            painter.line_segment([p(0.26, 0.18), p(0.26, 0.82)], stroke);
+            painter.line(vec![p(0.14, 0.68), p(0.26, 0.82), p(0.38, 0.68)], stroke);
+            painter.line_segment([p(0.50, 0.26), p(0.66, 0.26)], stroke);
+            painter.line_segment([p(0.50, 0.50), p(0.76, 0.50)], stroke);
+            painter.line_segment([p(0.50, 0.74), p(0.88, 0.74)], stroke);
+        }
+        Icon::SortDate => {
+            painter.circle_stroke(p(0.50, 0.50), side * 0.34, stroke);
+            painter.line(vec![p(0.50, 0.29), p(0.50, 0.52), p(0.66, 0.62)], stroke);
+        }
     }
 }
 
@@ -450,6 +477,10 @@ mod tests {
             Icon::SaveAs,
             Icon::Check,
             Icon::Trash,
+            Icon::Play,
+            Icon::Pause,
+            Icon::SortName,
+            Icon::SortDate,
         ] {
             paint(icon, &painter, rect, Color32::WHITE);
         }

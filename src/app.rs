@@ -10,17 +10,21 @@ use image::DynamicImage;
 
 use crate::{
     actions::{self, Action},
-    config::Config,
+    config::{Config, SortMode},
     editor::{
-        self, EditOp, EditTool, EditorSession, QUICK_COLORS, SaveFormat, apply_ops, image_to_rgba,
-        rgba_has_alpha, save_image_atomic,
+        self, EditOp, EditTool, EditorSession, QUICK_COLORS, SaveFormat, rgba_has_alpha,
+        save_image_atomic,
     },
-    image_loader::{Decoded, ImageLoader, Metadata, PageContent, Selection},
+    image_loader::{
+        AnimationPlayer, AnimationTick, Decoded, ImageLoader, Metadata, PageContent, Selection,
+    },
     ui::{
         ACCENT,
-        crop_overlay::{AnnotationOverlayState, AnnotationStyle, CanvasGeometry, CropOverlayState},
+        crop_overlay::{
+            AnnotationOverlayState, AnnotationStyle, CanvasGeometry, CropOverlayState, CropParams,
+        },
         icons::Icon,
-        status_bar::{self, Notice},
+        status_bar::{self, Notice, StatusState},
         toolbar::{
             self, AssocDialogChoice, EDITOR_HEIGHT, EditorBarState, EditorCommand, OverwriteChoice,
             ToolbarState, TrashChoice, UnsavedChoice,
@@ -73,9 +77,11 @@ enum ModalDialog {
 pub struct FastView {
     config: Config,
     initial_path: Option<PathBuf>,
+    pending_edit_on_load: bool,
     loader: ImageLoader,
     loading: bool,
     displayed: Option<Displayed>,
+    animation: Option<AnimationPlayer>,
     edit: Option<EditWorkspace>,
     position: usize,
     count: usize,
@@ -89,7 +95,11 @@ pub struct FastView {
 }
 
 impl FastView {
-    pub fn new(ctx: &Context, initial_path: Option<PathBuf>) -> io::Result<Self> {
+    pub fn new(
+        ctx: &Context,
+        initial_path: Option<PathBuf>,
+        open_in_edit: bool,
+    ) -> io::Result<Self> {
         ctx.set_theme(egui::Theme::Dark);
         ctx.global_style_mut(|style| {
             style.interaction.selectable_labels = false;
@@ -115,12 +125,18 @@ impl FastView {
         #[cfg(windows)]
         crate::windows_assoc::ensure_window_icons(include_bytes!("../assets/icon.ico"));
 
+        let config = Config::load();
+        let loader = ImageLoader::new(ctx.clone(), config.sort_mode)?;
+        let pending_edit_on_load = open_in_edit && initial_path.is_some();
+
         Ok(Self {
-            config: Config::default(),
+            config,
             initial_path,
-            loader: ImageLoader::new(ctx.clone())?,
+            pending_edit_on_load,
+            loader,
             loading: false,
             displayed: None,
+            animation: None,
             edit: None,
             position: 0,
             count: 0,
@@ -141,6 +157,9 @@ impl FastView {
     }
 
     fn load(&mut self, ctx: &Context, selection: Selection) {
+        if !matches!(selection, Selection::RefreshSaved(_)) {
+            self.stop_animation(ctx, false);
+        }
         let limit = ctx.input(|i| i.max_texture_side);
         match self.loader.request(selection, limit) {
             Ok(()) => {
@@ -148,6 +167,70 @@ impl FastView {
                 self.notice = None;
             }
             Err(error) => self.notice = Some(Notice::new(Err(error))),
+        }
+    }
+
+    fn stop_animation(&mut self, ctx: &Context, restore_first_frame: bool) {
+        let had_anim = self.animation.take().is_some();
+        if had_anim
+            && restore_first_frame
+            && let Some(display) = &mut self.displayed
+        {
+            let max_side = ctx
+                .input(|i| i.max_texture_side)
+                .clamp(1, u32::MAX as usize) as u32;
+            let preview = display.image.preview(max_side);
+            display.texture.set(
+                preview,
+                TextureOptions {
+                    magnification: egui::TextureFilter::Nearest,
+                    ..TextureOptions::LINEAR
+                },
+            );
+        }
+    }
+
+    fn toggle_playback(&mut self, ctx: &Context) {
+        if self.edit.is_some() {
+            return;
+        }
+        let Some(display) = &self.displayed else {
+            return;
+        };
+        if !display.image.meta.is_animated {
+            return;
+        }
+        if let Some(anim) = &mut self.animation {
+            let next = !anim.is_playing();
+            anim.set_playing(next, ctx);
+        } else {
+            let max_side = ctx
+                .input(|i| i.max_texture_side)
+                .clamp(1, u32::MAX as usize) as u32;
+            match AnimationPlayer::start(ctx, display.image.meta.path.clone(), max_side) {
+                Ok(player) => {
+                    self.animation = Some(player);
+                    ctx.request_repaint();
+                }
+                Err(err) => {
+                    self.notice = Some(Notice::new(Err(format!(
+                        "No se pudo iniciar la animación · {err}"
+                    ))));
+                }
+            }
+        }
+    }
+
+    fn set_sort_mode(&mut self, mode: SortMode, ctx: &Context) {
+        if self.config.sort_mode != mode {
+            self.config.sort_mode = mode;
+            let _ = self.config.save();
+        }
+        let limit = ctx.input(|i| i.max_texture_side);
+        if let Err(err) = self.loader.request(Selection::SetSortMode(mode), limit) {
+            self.notice = Some(Notice::new(Err(err)));
+        } else {
+            self.notice = Some(Notice::info(format!("Orden: {}", mode.label())));
         }
     }
 
@@ -159,12 +242,14 @@ impl FastView {
         self.position = page.position;
         self.count = page.count;
         match page.content {
+            PageContent::Reordered => {}
             PageContent::Image {
                 decoded: image,
                 preview,
                 is_reload,
             } => {
                 if is_reload && let Some(display) = &mut self.displayed {
+                    self.animation = None;
                     let same_dims = display.image.pixels.width() == image.pixels.width()
                         && display.image.pixels.height() == image.pixels.height();
                     display.image = image;
@@ -206,6 +291,7 @@ impl FastView {
                     return;
                 }
 
+                self.animation = None;
                 self.edit = None;
                 let view = match &self.displayed {
                     Some(prev) => {
@@ -228,13 +314,20 @@ impl FastView {
                     texture,
                     view,
                 });
+                if std::mem::take(&mut self.pending_edit_on_load) {
+                    self.enter_edit_mode(ctx);
+                }
             }
             PageContent::Empty => {
+                self.pending_edit_on_load = false;
+                self.animation = None;
                 self.edit = None;
                 self.displayed = None;
             }
             PageContent::Error(error) => {
+                self.pending_edit_on_load = false;
                 self.notice = Some(Notice::new(Err(error)));
+                self.animation = None;
                 self.edit = None;
                 self.displayed = None;
             }
@@ -242,6 +335,7 @@ impl FastView {
     }
 
     fn enter_edit_mode(&mut self, ctx: &Context) {
+        self.stop_animation(ctx, true);
         let Some(display) = &mut self.displayed else {
             return;
         };
@@ -251,6 +345,11 @@ impl FastView {
         let max_side = ctx.input(|i| i.max_texture_side).min(2048) as u32;
         let mut session =
             EditorSession::new(&display.image.pixels, &display.image.meta.path, max_side);
+        session.color_index = self
+            .config
+            .last_annotation_color
+            .min(QUICK_COLORS.len().saturating_sub(1));
+        session.stroke_size = self.config.last_stroke_size;
         let initial_turns = display.view.turns();
         if initial_turns != 0 {
             match initial_turns {
@@ -425,13 +524,22 @@ impl FastView {
                 self.refresh_edit_preview(false);
             }
             EditorCommand::SelectColor(idx) => {
+                let clamped = idx.min(QUICK_COLORS.len().saturating_sub(1));
                 if let Some(workspace) = &mut self.edit {
-                    workspace.session.color_index = idx.min(QUICK_COLORS.len().saturating_sub(1));
+                    workspace.session.color_index = clamped;
+                }
+                if self.config.last_annotation_color != clamped {
+                    self.config.last_annotation_color = clamped;
+                    let _ = self.config.save();
                 }
             }
             EditorCommand::SelectStroke(size) => {
                 if let Some(workspace) = &mut self.edit {
                     workspace.session.stroke_size = size;
+                }
+                if self.config.last_stroke_size != size {
+                    self.config.last_stroke_size = size;
+                    let _ = self.config.save();
                 }
             }
             EditorCommand::Undo => {
@@ -544,6 +652,7 @@ impl FastView {
                 original_size,
                 bytes,
                 format: format.label(),
+                is_animated: false,
             },
             pixels: DynamicImage::ImageRgba8(rendered),
         });
@@ -633,6 +742,7 @@ impl FastView {
             Action::Toolbar => {
                 self.config.toolbar = !self.config.toolbar;
                 self.toolbar_peek_rect = None;
+                let _ = self.config.save();
                 self.notice = if self.config.toolbar {
                     None
                 } else {
@@ -641,7 +751,16 @@ impl FastView {
                     ))
                 };
             }
-            Action::Grid => self.config.alpha_grid = !self.config.alpha_grid,
+            Action::Grid => {
+                self.config.alpha_grid = !self.config.alpha_grid;
+                let _ = self.config.save();
+            }
+            Action::ToggleSortMode => {
+                let next = self.config.sort_mode.toggled();
+                self.set_sort_mode(next, ctx);
+            }
+            Action::SetSortMode(mode) => self.set_sort_mode(mode, ctx),
+            Action::TogglePlayback => self.toggle_playback(ctx),
             Action::DeleteToTrash => self.prompt_move_to_trash(),
             Action::Edit => {
                 if self.edit.is_some() {
@@ -695,10 +814,7 @@ impl FastView {
             }
             Action::CopyImage if self.edit.is_some() => {
                 if let (Some(display), Some(workspace)) = (&self.displayed, &self.edit) {
-                    let rendered = apply_ops(
-                        image_to_rgba(&display.image.pixels).as_ref(),
-                        workspace.session.ops(),
-                    );
+                    let rendered = workspace.session.render_full(&display.image.pixels);
                     let dyn_img = DynamicImage::ImageRgba8(rendered);
                     self.notice = Some(Notice::new(
                         actions::copy_image(&dyn_img, 0)
@@ -733,6 +849,7 @@ impl FastView {
     fn confirm_move_to_trash(&mut self, path: PathBuf, file_name: &str, ctx: &Context) {
         match actions::move_to_trash(&path) {
             Ok(()) => {
+                self.stop_animation(ctx, false);
                 self.edit = None;
                 self.load(ctx, Selection::RemoveDeleted(path));
                 self.notice = Some(Notice::info(format!("Movida a la Papelera: {file_name}")));
@@ -810,6 +927,15 @@ impl FastView {
             is_actual_size,
             editing: self.edit.is_some(),
             windows_registered: self.windows_registered,
+            sort_mode: self.config.sort_mode,
+            is_animated: self
+                .displayed
+                .as_ref()
+                .is_some_and(|d| d.image.meta.is_animated),
+            anim_playing: self
+                .animation
+                .as_ref()
+                .is_some_and(AnimationPlayer::is_playing),
         }
     }
 
@@ -860,7 +986,10 @@ impl FastView {
                     ui.ctx().set_cursor_icon(CursorIcon::Grab);
                 }
 
-                if let Some(cursor) = response.hover_pos() {
+                if let Some(cursor) = ui
+                    .input(|i| i.pointer.hover_pos())
+                    .filter(|p| rect.contains(*p))
+                {
                     let factor =
                         ui.input(|i| (i.smooth_scroll_delta().y * 0.004).exp() * i.zoom_delta());
                     if factor != 1.0 {
@@ -882,47 +1011,50 @@ impl FastView {
 
             if !modal_open && let Some(workspace) = &mut self.edit {
                 let space_held = ui.input(|i| i.key_down(Key::Space));
-                if !space_held {
-                    let image_rect = display.view.rect();
-                    let logical_dims = workspace.session.logical_dimensions();
-                    match workspace.session.tool {
-                        EditTool::Crop => {
-                            workspace
-                                .crop
-                                .sync_bounds(logical_dims, workspace.session.aspect);
-                            workspace.crop.show(
-                                ui,
-                                &painter,
-                                &response,
-                                rect,
+                let allow_primary_drag = !space_held;
+                let image_rect = display.view.rect();
+                let logical_dims = workspace.session.logical_dimensions();
+                match workspace.session.tool {
+                    EditTool::Crop => {
+                        workspace
+                            .crop
+                            .sync_bounds(logical_dims, workspace.session.aspect);
+                        workspace.crop.show(
+                            ui,
+                            &painter,
+                            &response,
+                            CropParams {
+                                canvas_rect: rect,
                                 image_rect,
-                                workspace.session.aspect,
-                            );
-                        }
-                        EditTool::Rect | EditTool::Arrow | EditTool::Pixelate => {
-                            let style = AnnotationStyle {
-                                tool: workspace.session.tool,
-                                color: workspace.session.current_color(),
-                                thickness_px: workspace.session.stroke_size.stroke_px(logical_dims),
-                                pixelate_block_px: workspace
-                                    .session
-                                    .stroke_size
-                                    .pixelate_block(logical_dims),
-                            };
-                            committed_annotation = workspace.annotation.show(
-                                ui,
-                                &painter,
-                                &response,
-                                CanvasGeometry {
-                                    canvas_rect: rect,
-                                    image_rect,
-                                    img_size: logical_dims,
-                                },
-                                style,
-                            );
-                        }
-                        EditTool::Transform => {}
+                                aspect: workspace.session.aspect,
+                                allow_primary_drag,
+                            },
+                        );
                     }
+                    EditTool::Rect | EditTool::Arrow | EditTool::Pixelate => {
+                        let style = AnnotationStyle {
+                            tool: workspace.session.tool,
+                            color: workspace.session.current_color(),
+                            thickness_px: workspace.session.stroke_size.stroke_px(logical_dims),
+                            pixelate_block_px: workspace
+                                .session
+                                .stroke_size
+                                .pixelate_block(logical_dims),
+                        };
+                        committed_annotation = workspace.annotation.show(
+                            ui,
+                            &painter,
+                            &response,
+                            CanvasGeometry {
+                                canvas_rect: rect,
+                                image_rect,
+                                img_size: logical_dims,
+                            },
+                            style,
+                            allow_primary_drag,
+                        );
+                    }
+                    EditTool::Transform => {}
                 }
             }
         } else if !self.loading {
@@ -1047,6 +1179,28 @@ impl eframe::App for FastView {
             self.icons_verified = true;
         }
         self.receive(&ctx);
+        if self.edit.is_none()
+            && let Some(anim) = &mut self.animation
+        {
+            match anim.tick(&ctx) {
+                AnimationTick::Frame(frame) => {
+                    if let Some(display) = &mut self.displayed {
+                        display.texture.set(
+                            frame.clone(),
+                            TextureOptions {
+                                magnification: egui::TextureFilter::Nearest,
+                                ..TextureOptions::LINEAR
+                            },
+                        );
+                    }
+                }
+                AnimationTick::Error(err) => {
+                    self.notice = Some(Notice::new(Err(err)));
+                    self.animation = None;
+                }
+                AnimationTick::Idle => {}
+            }
+        }
 
         if ctx.input(|i| i.viewport().close_requested()) {
             if self.allow_close_once {
@@ -1087,11 +1241,18 @@ impl eframe::App for FastView {
             let wants_kb = ctx.egui_wants_keyboard_input();
             let editing = self.edit.is_some();
             let shortcuts = ctx.input(|i| {
-                i.events
+                let mut list = Vec::new();
+                for action in i
+                    .events
                     .iter()
                     .filter_map(Action::shortcut)
-                    .filter(|action| *action != Action::DeleteToTrash || (!wants_kb && !editing))
-                    .collect::<Vec<_>>()
+                    .filter(|action| action.allowed_for_shortcut(wants_kb, editing))
+                {
+                    if !list.contains(&action) {
+                        list.push(action);
+                    }
+                }
+                list
             });
             for action in shortcuts {
                 self.act(action, &ctx, frame);
@@ -1141,13 +1302,21 @@ impl eframe::App for FastView {
                     let is_fit = d.view.is_fit();
                     (&d.image.meta, zoom, is_fit)
                 });
+                let anim_playing = self
+                    .animation
+                    .as_ref()
+                    .is_some_and(AnimationPlayer::is_playing);
                 status_action = status_bar::show(
                     ui,
-                    status_info,
-                    self.position,
-                    self.count,
-                    self.loading,
-                    self.notice.as_ref(),
+                    StatusState {
+                        image: status_info,
+                        position: self.position,
+                        count: self.count,
+                        loading: self.loading,
+                        editing: self.edit.is_some(),
+                        anim_playing,
+                        notice: self.notice.as_ref(),
+                    },
                 );
             });
 

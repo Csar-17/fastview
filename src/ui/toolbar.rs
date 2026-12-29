@@ -8,6 +8,7 @@ use eframe::egui::{
 use super::icons::{self, Icon};
 use crate::{
     actions::Action::{self, *},
+    config::SortMode,
     editor::{AspectRatio, CropRect, EditTool, QUICK_COLORS, StrokeSize},
 };
 
@@ -21,6 +22,9 @@ pub struct ToolbarState {
     pub is_actual_size: bool,
     pub editing: bool,
     pub windows_registered: bool,
+    pub sort_mode: SortMode,
+    pub is_animated: bool,
+    pub anim_playing: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,9 +215,12 @@ fn is_enabled(action: Action, state: &ToolbarState) -> bool {
         | Grid
         | Toolbar
         | Fullscreen
+        | ToggleSortMode
+        | SetSortMode(_)
         | PromptDefaultViewer
         | OpenWindowsDefaultApps
         | UnregisterWindowsAssoc => true,
+        TogglePlayback => state.loaded && state.is_animated && !state.editing,
         Previous | Next => state.multiple && !state.editing,
         _ => state.loaded,
     }
@@ -225,6 +232,8 @@ fn is_active(action: Action, state: &ToolbarState) -> bool {
         Fit => state.loaded && state.is_fit,
         ActualSize => state.loaded && state.is_actual_size,
         Edit => state.loaded && state.editing,
+        ToggleSortMode => state.sort_mode == SortMode::ModifiedDesc,
+        TogglePlayback => state.loaded && state.is_animated && state.anim_playing,
         _ => false,
     }
 }
@@ -256,6 +265,10 @@ pub fn show(ui: &mut Ui, state: &ToolbarState) -> Option<Action> {
                         if tool_icon_button(ui, spec, state) {
                             clicked = Some(spec.action);
                         }
+                    }
+                    thin_divider(ui);
+                    if sort_toggle_button(ui, state) {
+                        clicked = Some(ToggleSortMode);
                     }
                 });
 
@@ -496,6 +509,55 @@ fn tool_icon_button(ui: &mut Ui, spec: &ButtonSpec, state: &ToolbarState) -> boo
     clicked
 }
 
+fn sort_toggle_button(ui: &mut Ui, state: &ToolbarState) -> bool {
+    let by_date = state.sort_mode == SortMode::ModifiedDesc;
+    let (rect, response) = ui.allocate_exact_size(vec2(28.0, 26.0), Sense::click());
+    let hovered = response.hovered();
+    if by_date {
+        ui.painter().rect(
+            rect,
+            6,
+            Color32::from_rgb(24, 72, 74),
+            Stroke::new(1.0, super::ACCENT),
+            egui::StrokeKind::Inside,
+        );
+    } else if hovered {
+        let fill = if response.is_pointer_button_down_on() {
+            Color32::from_rgb(56, 63, 75)
+        } else {
+            Color32::from_rgb(47, 53, 63)
+        };
+        ui.painter().rect_filled(rect, 6, fill);
+    }
+    let color = if by_date {
+        super::ACCENT
+    } else if hovered {
+        Color32::from_rgb(238, 242, 248)
+    } else {
+        Color32::from_rgb(198, 206, 218)
+    };
+    let icon = if by_date {
+        Icon::SortDate
+    } else {
+        Icon::SortName
+    };
+    icons::paint(
+        icon,
+        ui.painter(),
+        Rect::from_center_size(rect.center(), vec2(15.0, 15.0)),
+        color,
+    );
+    let clicked = response.clicked();
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(if by_date {
+            "Orden: Fecha (más recientes) · Clic para ordenar por nombre"
+        } else {
+            "Orden: Nombre (natural) · Clic para ordenar por fecha"
+        });
+    clicked
+}
+
 fn more_menu(
     ui: &mut Ui,
     state: &ToolbarState,
@@ -563,6 +625,40 @@ fn more_menu(
             false,
         ) {
             clicked = Some(COPY_PATH_SPEC.action);
+            ui.close();
+        }
+        if state.loaded && state.is_animated && !state.editing {
+            let (pb_icon, pb_label) = if state.anim_playing {
+                (Icon::Pause, "Pausar animación")
+            } else {
+                (Icon::Play, "Reproducir animación")
+            };
+            if menu_row(ui, pb_icon, pb_label, "P", true, state.anim_playing) {
+                clicked = Some(TogglePlayback);
+                ui.close();
+            }
+        }
+        ui.separator();
+        if menu_row(
+            ui,
+            Icon::SortName,
+            "Ordenar por nombre",
+            "",
+            true,
+            state.sort_mode == SortMode::Name,
+        ) {
+            clicked = Some(SetSortMode(SortMode::Name));
+            ui.close();
+        }
+        if menu_row(
+            ui,
+            Icon::SortDate,
+            "Ordenar por fecha (recientes)",
+            "",
+            true,
+            state.sort_mode == SortMode::ModifiedDesc,
+        ) {
+            clicked = Some(SetSortMode(SortMode::ModifiedDesc));
             ui.close();
         }
         #[cfg(windows)]
@@ -706,11 +802,36 @@ pub fn context_menu(ui: &mut Ui, state: &ToolbarState, toolbar_visible: bool) ->
         None,
         Some((Grid, Icon::Checkerboard, "Cuadrícula alfa", "G")),
         None,
+        Some((
+            SetSortMode(SortMode::Name),
+            Icon::SortName,
+            "Ordenar por nombre",
+            "",
+        )),
+        Some((
+            SetSortMode(SortMode::ModifiedDesc),
+            Icon::SortDate,
+            "Ordenar por fecha (recientes)",
+            "",
+        )),
+        None,
         Some((Open, Icon::OpenFolder, "Abrir archivo", "Ctrl+O")),
         Some((ShowInFolder, Icon::RevealFolder, "Mostrar en carpeta", "")),
         Some((DeleteToTrash, Icon::Trash, "Mover a la Papelera", "Supr")),
     ];
     let mut clicked = None;
+    if state.loaded && state.is_animated && !state.editing {
+        let (pb_icon, pb_label) = if state.anim_playing {
+            (Icon::Pause, "Pausar animación")
+        } else {
+            (Icon::Play, "Reproducir animación")
+        };
+        if menu_row(ui, pb_icon, pb_label, "P", true, state.anim_playing) {
+            clicked = Some(TogglePlayback);
+            ui.close();
+        }
+        ui.separator();
+    }
     for entry in entries {
         let Some(&(action, icon, label, key)) = entry.as_ref() else {
             ui.separator();

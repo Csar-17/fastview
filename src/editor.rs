@@ -476,7 +476,12 @@ impl EditorSession {
         apply_ops(&self.preview_base, &scaled)
     }
 
-    fn effective_ops(&self) -> Vec<EditOp> {
+    pub fn render_full(&self, base: &DynamicImage) -> RgbaImage {
+        let effective = self.effective_ops();
+        apply_ops(image_to_rgba(base).as_ref(), &effective)
+    }
+
+    pub fn effective_ops(&self) -> Vec<EditOp> {
         let mut effective = self.ops.clone();
         if let Some(degrees) = self.live_straighten {
             let trailing = matches!(effective.last(), Some(EditOp::Straighten { .. }));
@@ -1511,5 +1516,22 @@ mod tests {
             })
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn render_full_applies_session_ops_for_clipboard_copy() {
+        let base = DynamicImage::ImageRgba8(sample_rgba(32, 16));
+        let mut session = EditorSession::new(&base, Path::new("foto.png"), 2048);
+        session.push(EditOp::Crop(CropRect {
+            x: 4,
+            y: 2,
+            width: 12,
+            height: 8,
+        }));
+        session.push(EditOp::Rotate90 { clockwise: true });
+        let rendered = session.render_full(&base);
+        let expected = apply_ops(image_to_rgba(&base).as_ref(), session.ops());
+        assert_eq!(rendered.dimensions(), (8, 12));
+        assert_eq!(rendered.as_raw(), expected.as_raw());
     }
 }

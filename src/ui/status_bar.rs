@@ -1,12 +1,13 @@
-//! Estado de la imagen, avisos temporales y selector rápido de zoom.
+//! Estado de la imagen, avisos temporales, control de animación y selector de zoom.
 
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Color32, CursorIcon, FontId, Label, Layout, Popup, RichText, Sense, Ui, pos2, vec2,
+    self, Align, Color32, CursorIcon, FontId, Label, Layout, Popup, RichText, Sense, Stroke, Ui,
+    pos2, vec2,
 };
 
-use super::icons::Icon;
+use super::icons::{self, Icon};
 use super::toolbar;
 use crate::{actions::Action, image_loader::Metadata};
 
@@ -53,14 +54,26 @@ fn file_size(bytes: u64) -> String {
     }
 }
 
-pub fn show(
-    ui: &mut Ui,
-    image: Option<(&Metadata, f32, bool)>,
-    position: usize,
-    count: usize,
-    loading: bool,
-    notice: Option<&Notice>,
-) -> Option<Action> {
+pub struct StatusState<'a> {
+    pub image: Option<(&'a Metadata, f32, bool)>,
+    pub position: usize,
+    pub count: usize,
+    pub loading: bool,
+    pub editing: bool,
+    pub anim_playing: bool,
+    pub notice: Option<&'a Notice>,
+}
+
+pub fn show(ui: &mut Ui, state: StatusState<'_>) -> Option<Action> {
+    let StatusState {
+        image,
+        position,
+        count,
+        loading,
+        editing,
+        anim_playing,
+        notice,
+    } = state;
     let mut action = None;
     egui::Frame::NONE
         .fill(ui.visuals().panel_fill)
@@ -84,6 +97,12 @@ pub fn show(
                 if let Some((meta, zoom, is_fit)) = image {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         action = zoom_selector(ui, zoom, is_fit);
+                        if meta.is_animated && !editing {
+                            ui.separator();
+                            if playback_button(ui, anim_playing, ui.available_width() > 420.0) {
+                                action = Some(Action::TogglePlayback);
+                            }
+                        }
                         if ui.available_width() > 490. || notice.is_none() && !loading {
                             ui.separator();
                             ui.label(meta.format);
@@ -104,6 +123,76 @@ pub fn show(
             });
         });
     action
+}
+
+fn playback_button(ui: &mut Ui, playing: bool, show_label: bool) -> bool {
+    let label = if playing { "Pausar" } else { "Animar" };
+    let font = FontId::proportional(12.0);
+    let galley = show_label.then(|| {
+        ui.painter()
+            .layout_no_wrap(label.to_owned(), font, Color32::WHITE)
+    });
+    let width = galley.as_ref().map_or(24.0, |g| g.size().x + 26.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 22.0), Sense::click());
+    let hovered = response.hovered();
+    let down = response.is_pointer_button_down_on();
+    let (fill, stroke, fg) = if playing {
+        (
+            if down {
+                Color32::from_rgb(20, 62, 64)
+            } else {
+                Color32::from_rgb(24, 72, 74)
+            },
+            Stroke::new(1.0, super::ACCENT),
+            super::ACCENT,
+        )
+    } else if hovered {
+        (
+            if down {
+                Color32::from_rgb(56, 63, 75)
+            } else {
+                Color32::from_rgb(42, 47, 56)
+            },
+            Stroke::new(1.0, Color32::from_rgb(70, 78, 92)),
+            super::ACCENT,
+        )
+    } else {
+        (
+            Color32::from_rgb(33, 37, 44),
+            Stroke::new(1.0, Color32::from_rgb(52, 58, 68)),
+            Color32::from_rgb(218, 224, 232),
+        )
+    };
+    ui.painter()
+        .rect(rect, 5, fill, stroke, egui::StrokeKind::Inside);
+    let icon = if playing { Icon::Pause } else { Icon::Play };
+    let icon_center = if galley.is_some() {
+        pos2(rect.left() + 11.0, rect.center().y)
+    } else {
+        rect.center()
+    };
+    icons::paint(
+        icon,
+        ui.painter(),
+        egui::Rect::from_center_size(icon_center, vec2(11.0, 11.0)),
+        fg,
+    );
+    if let Some(galley) = galley {
+        ui.painter().galley(
+            pos2(rect.left() + 20.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg,
+        );
+    }
+    let clicked = response.clicked();
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(if playing {
+            "Pausar animación (P)"
+        } else {
+            "Reproducir animación (P)"
+        });
+    clicked
 }
 
 fn zoom_selector(ui: &mut Ui, zoom: f32, is_fit: bool) -> Option<Action> {
@@ -133,7 +222,7 @@ fn zoom_selector(ui: &mut Ui, zoom: f32, is_fit: bool) -> Option<Action> {
             pos2(cx, cy - 1.5),
             pos2(cx + 3.0, cy + 1.5),
         ],
-        egui::Stroke::new(1.2, color),
+        Stroke::new(1.2, color),
     );
 
     let mut chosen = None;

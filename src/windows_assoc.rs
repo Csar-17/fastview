@@ -317,7 +317,7 @@ pub fn ensure_window_icons(ico_bytes: &[u8]) -> bool {
     true
 }
 
-fn find_main_window_on_thread() -> HWND {
+pub(crate) fn find_main_window_on_thread() -> HWND {
     let mut found: HWND = ptr::null_mut();
     let tid = unsafe { GetCurrentThreadId() };
     unsafe {

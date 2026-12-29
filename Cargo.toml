@@ -1,13 +1,13 @@
 [package]
 name = "fastview"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 description = "Visor de imágenes instantáneo y ligero para Windows"
 license = "MIT"
 
 [dependencies]
 arboard = "3.7.0"
-eframe = "0.38.1"
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "system_fonts"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 rfd = "0.18.0"
 

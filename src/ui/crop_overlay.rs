@@ -80,6 +80,13 @@ pub struct CropOverlayState {
     drag: Option<CropDrag>,
 }
 
+pub struct CropParams {
+    pub canvas_rect: Rect,
+    pub image_rect: Rect,
+    pub aspect: AspectRatio,
+    pub allow_primary_drag: bool,
+}
+
 impl CropOverlayState {
     pub fn new(bounds: (u32, u32)) -> Self {
         Self {
@@ -157,19 +164,27 @@ impl CropOverlayState {
         ui: &Ui,
         painter: &Painter,
         response: &egui::Response,
-        canvas_rect: Rect,
-        image_rect: Rect,
-        aspect: AspectRatio,
+        params: CropParams,
     ) {
+        let CropParams {
+            canvas_rect,
+            image_rect,
+            aspect,
+            allow_primary_drag,
+        } = params;
         let (bw, bh) = (self.bounds.0.max(1), self.bounds.1.max(1));
         let ratio = aspect.ratio(self.bounds);
         let screen_rect = self.screen_rect(image_rect);
 
-        let hovered_handle = ui
-            .input(|i| i.pointer.hover_pos())
-            .and_then(|pos| hit_test_handle(pos, screen_rect));
+        let hovered_handle = if allow_primary_drag {
+            ui.input(|i| i.pointer.hover_pos())
+                .and_then(|pos| hit_test_handle(pos, screen_rect))
+        } else {
+            None
+        };
 
-        if response.drag_started_by(egui::PointerButton::Primary)
+        if allow_primary_drag
+            && response.drag_started_by(egui::PointerButton::Primary)
             && let Some(pos) = response.interact_pointer_pos()
         {
             let px = screen_to_pixel(pos, image_rect, (bw, bh));
@@ -178,18 +193,19 @@ impl CropOverlayState {
                     kind,
                     orig: (self.x, self.y, self.w, self.h),
                 });
-            } else if screen_rect.contains(pos) {
+            } else if screen_rect.contains(pos) && canvas_rect.contains(pos) {
                 self.drag = Some(CropDrag::Move {
                     start_px: px,
                     orig: (self.x, self.y, self.w, self.h),
                 });
-            } else if image_rect.contains(pos) {
+            } else if canvas_rect.contains(pos) && image_rect.contains(pos) {
                 self.drag = Some(CropDrag::NewBox { start_px: px });
             }
         }
 
         if let Some(drag) = self.drag {
-            if response.dragged_by(egui::PointerButton::Primary)
+            if allow_primary_drag
+                && response.dragged_by(egui::PointerButton::Primary)
                 && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
             {
                 let cur = screen_to_pixel(pos, image_rect, (bw, bh));
@@ -213,7 +229,10 @@ impl CropOverlayState {
                     }
                 }
             }
-            if response.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+            if !allow_primary_drag
+                || response.drag_stopped()
+                || !ui.input(|i| i.pointer.primary_down())
+            {
                 self.drag = None;
             }
         }
@@ -225,7 +244,8 @@ impl CropOverlayState {
                 CropDrag::NewBox { .. } => CursorIcon::Crosshair,
             };
             ui.ctx().set_cursor_icon(icon);
-        } else if response.hovered()
+        } else if allow_primary_drag
+            && response.hovered()
             && !response.context_menu_opened()
             && let Some(pos) = ui.input(|i| i.pointer.hover_pos())
         {
@@ -508,23 +528,25 @@ fn paint_crop_overlay(
         );
     }
 
+    let clipped = painter.with_clip_rect(canvas_rect);
+
     // Regla de tercios sutil dentro del área seleccionada.
     let grid_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 42));
     for frac in [1.0 / 3.0, 2.0 / 3.0] {
-        let gx = inner.left() + inner.width() * frac;
-        let gy = inner.top() + inner.height() * frac;
-        painter.line_segment(
-            [pos2(gx, inner.top()), pos2(gx, inner.bottom())],
+        let gx = crop_screen.left() + crop_screen.width() * frac;
+        let gy = crop_screen.top() + crop_screen.height() * frac;
+        clipped.line_segment(
+            [pos2(gx, crop_screen.top()), pos2(gx, crop_screen.bottom())],
             grid_stroke,
         );
-        painter.line_segment(
-            [pos2(inner.left(), gy), pos2(inner.right(), gy)],
+        clipped.line_segment(
+            [pos2(crop_screen.left(), gy), pos2(crop_screen.right(), gy)],
             grid_stroke,
         );
     }
 
-    painter.rect_stroke(
-        inner,
+    clipped.rect_stroke(
+        crop_screen,
         0,
         Stroke::new(2.0, Color32::from_black_alpha(120)),
         StrokeKind::Outside,
@@ -534,7 +556,12 @@ fn paint_crop_overlay(
     } else {
         Color32::from_gray(244)
     };
-    painter.rect_stroke(inner, 0, Stroke::new(1.5, border_color), StrokeKind::Middle);
+    clipped.rect_stroke(
+        crop_screen,
+        0,
+        Stroke::new(1.5, border_color),
+        StrokeKind::Middle,
+    );
 
     let active_handle = match drag {
         Some(CropDrag::Handle { kind, .. }) => Some(kind),
@@ -635,6 +662,7 @@ impl AnnotationOverlayState {
         response: &egui::Response,
         geom: CanvasGeometry,
         style: AnnotationStyle,
+        allow_primary_drag: bool,
     ) -> Option<EditOp> {
         let CanvasGeometry {
             canvas_rect,
@@ -642,12 +670,14 @@ impl AnnotationOverlayState {
             img_size,
         } = geom;
         let mut committed = None;
-        if response.hovered() && !response.context_menu_opened() {
+        if allow_primary_drag && response.hovered() && !response.context_menu_opened() {
             ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
         }
 
-        if response.drag_started_by(egui::PointerButton::Primary)
+        if allow_primary_drag
+            && response.drag_started_by(egui::PointerButton::Primary)
             && let Some(pos) = response.interact_pointer_pos()
+            && canvas_rect.contains(pos)
             && image_rect.contains(pos)
         {
             let px = screen_to_pixel(pos, image_rect, img_size);
@@ -659,12 +689,16 @@ impl AnnotationOverlayState {
         }
 
         if let Some(drag) = &mut self.drag {
-            if response.dragged_by(egui::PointerButton::Primary)
+            if allow_primary_drag
+                && response.dragged_by(egui::PointerButton::Primary)
                 && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
             {
                 drag.current_px = screen_to_pixel(pos, image_rect, img_size);
             }
-            if response.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+            if !allow_primary_drag
+                || response.drag_stopped()
+                || !ui.input(|i| i.pointer.primary_down())
+            {
                 let d = *drag;
                 self.drag = None;
                 committed = build_annotation_op(
@@ -677,8 +711,9 @@ impl AnnotationOverlayState {
         }
 
         if let Some(drag) = self.drag {
+            let clipped = painter.with_clip_rect(canvas_rect);
             paint_annotation_preview(
-                painter,
+                &clipped,
                 canvas_rect,
                 image_rect,
                 img_size,
@@ -786,7 +821,7 @@ fn paint_annotation_preview(
     }
 }
 
-fn screen_to_pixel(pos: Pos2, image_rect: Rect, img_size: (u32, u32)) -> (f32, f32) {
+pub fn screen_to_pixel(pos: Pos2, image_rect: Rect, img_size: (u32, u32)) -> (f32, f32) {
     let px = ((pos.x - image_rect.left()) / image_rect.width().max(1.0) * img_size.0 as f32)
         .clamp(0.0, img_size.0 as f32);
     let py = ((pos.y - image_rect.top()) / image_rect.height().max(1.0) * img_size.1 as f32)
@@ -794,7 +829,7 @@ fn screen_to_pixel(pos: Pos2, image_rect: Rect, img_size: (u32, u32)) -> (f32, f
     (px, py)
 }
 
-fn pixel_to_screen(px: f32, py: f32, image_rect: Rect, img_size: (f32, f32)) -> Pos2 {
+pub fn pixel_to_screen(px: f32, py: f32, image_rect: Rect, img_size: (f32, f32)) -> Pos2 {
     pos2(
         image_rect.left() + (px / img_size.0.max(1.0)) * image_rect.width(),
         image_rect.top() + (py / img_size.1.max(1.0)) * image_rect.height(),
@@ -824,5 +859,54 @@ mod tests {
         assert_eq!(rect.height, 900);
         assert_eq!(rect.width, 506);
         assert!(rect.x + rect.width <= 1600);
+    }
+
+    #[test]
+    fn maps_coordinates_accurately_under_zoom_and_pan_across_dpi() {
+        use crate::viewport::Viewport;
+
+        for dpi in [1.0_f32, 1.5, 2.0] {
+            let img_size = (1200_u32, 800_u32);
+            let mut view = Viewport::new(img_size.0, img_size.1);
+            view.set_canvas(
+                Rect::from_min_size(pos2(0.0, 46.0), vec2(1000.0, 640.0)),
+                dpi,
+            );
+            view.zoom_at(3.0, Some(pos2(500.0, 366.0)));
+            view.pan(vec2(-140.0, 95.0));
+
+            let image_rect = view.rect();
+            let target_px = (340.5_f32, 512.25_f32);
+            let screen = pixel_to_screen(
+                target_px.0,
+                target_px.1,
+                image_rect,
+                (img_size.0 as f32, img_size.1 as f32),
+            );
+            let recovered = screen_to_pixel(screen, image_rect, img_size);
+            assert!((recovered.0 - target_px.0).abs() < 0.01);
+            assert!((recovered.1 - target_px.1).abs() < 0.01);
+
+            // Anotación sobre píxeles reales con zoom y paneo activos.
+            let p1 = pixel_to_screen(100.0, 200.0, image_rect, (1200.0, 800.0));
+            let p2 = pixel_to_screen(450.0, 620.0, image_rect, (1200.0, 800.0));
+            let drag = AnnotationDrag {
+                tool: EditTool::Rect,
+                start_px: screen_to_pixel(p1, image_rect, img_size),
+                current_px: screen_to_pixel(p2, image_rect, img_size),
+            };
+            let op = build_annotation_op(drag, [110, 218, 206, 255], 4, 12).unwrap();
+            assert_eq!(
+                op,
+                EditOp::Rect {
+                    x0: 100,
+                    y0: 200,
+                    x1: 450,
+                    y1: 620,
+                    color: [110, 218, 206, 255],
+                    thickness: 4,
+                }
+            );
+        }
     }
 }
